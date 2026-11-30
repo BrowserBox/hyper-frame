@@ -11,7 +11,7 @@ npm i --save @browserbox/hyper-frame
 ```
 
 ```html
-<script type="module" src="https://hyper-frame.art/hyper-frame.js"></script>
+<script type="module" src="https://cdn.jsdelivr.net/npm/@browserbox/hyper-frame@4/src/hyper-frame.js"></script>
 <hyper-frame
   id="bbx"
   login-link="https://example.com:9999/login?token=your_login_link"
