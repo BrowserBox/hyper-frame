@@ -2,7 +2,7 @@
 
 **`<hyper-frame>` — an iframe that can frame any website.**
 
-Hyper-Frame embeds a [BrowserBox](https://github.com/BrowserBox/BrowserBox) session in your page. This element is AGPL-3.0; BrowserBox is commercial software and needs a license. [Choose a BrowserBox evaluation](https://browserbox.io/go/gh-hyperframe-readme?to=evaluate).
+Hyper-Frame embeds a [BrowserBox](https://github.com/BrowserBox/BrowserBox) session in your page. This element is AGPL-3.0; BrowserBox is commercial software and needs a license. [Choose a BrowserBox evaluation](https://browserbox.io/go/gh-hyper-frame-readme?to=evaluate).
 
 Install via npm:
 
