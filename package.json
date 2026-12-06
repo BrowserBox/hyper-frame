@@ -3,6 +3,7 @@
   "version": "4.0.0",
   "author": "@dosy",
   "description": "Hyper-Frame — an iframe that can frame any website",
+  "homepage": "https://browserbox.io/go/pkg-npm-hf?to=evaluate",
   "type": "module",
   "main": "src/hyper-frame.js",
   "exports": {
