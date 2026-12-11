@@ -68,6 +68,15 @@
  * console.log(tabs); // [{ index: 0, id: '...', url: '...', title: '...' }]
  */
 
+function safeUrlForLog(value) {
+  try {
+    const url = new URL(value, window.location.href);
+    return url.origin;
+  } catch {
+    return '[invalid URL]';
+  }
+}
+
 function readOnlyProperty(getter) {
   return {
     enumerable: true,
@@ -1966,8 +1975,8 @@ class HyperFrame extends HTMLElement {
     const stack = new Error().stack || '(no stack available)';
     debugHyperFrame('[DEBUG][SRC_ASSIGN]', {
       reason,
-      currentSrc: this.iframe.src,
-      nextSrc,
+      currentSrc: safeUrlForLog(this.iframe.src),
+      nextSrc: safeUrlForLog(nextSrc),
       stack,
     });
     this.iframe.src = nextSrc;
@@ -2018,7 +2027,7 @@ class HyperFrame extends HTMLElement {
 
     console.info('[hyper-frame] attempting one-shot silent recovery reload', {
       reason,
-      nextSrc,
+      nextSrc: safeUrlForLog(nextSrc),
     });
     this._assignIframeSrc(nextSrc, 'silent-recovery');
     return true;
@@ -2504,13 +2513,31 @@ class HyperFrame extends HTMLElement {
     this._legacyTabsCache = this._legacyTabsCache.map((tab, i) => ({ ...tab, index: i }));
   }
 
-  _resetTabsToCleanSlate(force = false, urlOverride = null) {
+  async _resetTabsToCleanSlate(force = false, urlOverride = null) {
     const attrValue = this.getAttribute('first-load-cleanse');
     if (!force && attrValue === null) return;
     const loginLink = this.getAttribute('login-link');
     if (!loginLink) return;
-    const storageKey = `bbx-session-init:${loginLink}`;
     try {
+      const prefix = 'bbx-session-init:';
+      const digestKey = async (link) => {
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(link));
+        const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+        return `${prefix}sha256:${hash}`;
+      };
+      // Migrate each old marker before removing it so other sessions stay initialized.
+      const legacyKeys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(prefix) && !/^bbx-session-init:sha256:[a-f0-9]{64}$/.test(key)) legacyKeys.push(key);
+      }
+      for (const key of legacyKeys) {
+        const migratedKey = await digestKey(key.slice(prefix.length));
+        if (localStorage.getItem(key)) localStorage.setItem(migratedKey, '1');
+        localStorage.removeItem(key);
+      }
+      const storageKey = await digestKey(loginLink);
+      if (this.getAttribute('login-link') !== loginLink) return;
       if (localStorage.getItem(storageKey)) return;
       localStorage.setItem(storageKey, '1');
     } catch {
@@ -2965,18 +2992,11 @@ class HyperFrame extends HTMLElement {
     }
 
     if (payload.type === 'bbx-sos') {
-      const incoming = (payload.data && typeof payload.data === 'object')
-        ? payload.data
-        : {};
-      const reasonCode = typeof incoming.reasonCode === 'string' && incoming.reasonCode.length > 0
-        ? incoming.reasonCode
-        : 'browser-unusable';
+      // Child-provided fields can contain login URLs, tokens, or arbitrary nested data.
+      const reasonCode = 'browser-unusable';
       const detail = {
-        ...incoming,
         reasonCode,
         iframeOrigin: event.origin,
-        routingMid: this._routingMid || '',
-        loginLink: this.loginLink || '',
         forwardedAt: Date.now(),
         forwardedBy: 'hyper-frame',
       };
