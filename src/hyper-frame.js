@@ -68,6 +68,15 @@
  * console.log(tabs); // [{ index: 0, id: '...', url: '...', title: '...' }]
  */
 
+function safeUrlForLog(value) {
+  try {
+    const url = new URL(value, window.location.href);
+    return `${url.protocol}//[redacted]`;
+  } catch {
+    return '[invalid URL]';
+  }
+}
+
 function readOnlyProperty(getter) {
   return {
     enumerable: true,
@@ -1963,12 +1972,10 @@ class HyperFrame extends HTMLElement {
   }
 
   _assignIframeSrc(nextSrc, reason) {
-    const stack = new Error().stack || '(no stack available)';
     debugHyperFrame('[DEBUG][SRC_ASSIGN]', {
       reason,
-      currentSrc: this.iframe.src,
-      nextSrc,
-      stack,
+      currentSrc: safeUrlForLog(this.iframe.src),
+      nextSrc: safeUrlForLog(nextSrc),
     });
     this.iframe.src = nextSrc;
   }
@@ -2018,7 +2025,7 @@ class HyperFrame extends HTMLElement {
 
     console.info('[hyper-frame] attempting one-shot silent recovery reload', {
       reason,
-      nextSrc,
+      nextSrc: safeUrlForLog(nextSrc),
     });
     this._assignIframeSrc(nextSrc, 'silent-recovery');
     return true;
@@ -2056,47 +2063,72 @@ class HyperFrame extends HTMLElement {
   }
 
   _refreshRoutingMid(loginLink = this.getAttribute('login-link')) {
-    let storageKey = this._midStorageKey;
-    let midFromLogin = '';
+    let parsed;
     try {
-      const parsed = new URL(loginLink || '', window.location.href);
-      storageKey = `bbx.embedder.mid:${parsed.origin}`;
-      midFromLogin = this._normalizeMid(parsed.searchParams.get('mid'));
+      parsed = new URL(loginLink || '', window.location.href);
     } catch {
-      // Keep fallback values when login-link is not parseable.
+      return this._routingMid || '';
     }
-
-    let persistedMid = '';
+    const origin = parsed.origin;
+    const midFromLogin = this._normalizeMid(parsed.searchParams.get('mid'));
+    const prefix = 'bbx.embedder.mid:';
+    let storage;
+    const legacy = [];
     try {
-      persistedMid = this._normalizeMid(window.localStorage?.getItem?.(storageKey));
-    } catch {
-      // Storage may be blocked in some embedding contexts.
-    }
-
-    const resolvedMid = midFromLogin || persistedMid || this._routingMid;
-    this._midStorageKey = storageKey;
-    this._routingMid = resolvedMid || '';
-
-    if (midFromLogin) {
-      try {
-        window.localStorage?.setItem?.(storageKey, midFromLogin);
-      } catch {
-        // Storage writes are best-effort only.
+      storage = window.localStorage;
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key?.startsWith(prefix) && !/^bbx\.embedder\.mid:sha256:[a-f0-9]{64}$/.test(key)) {
+          legacy.push([key.slice(prefix.length), this._normalizeMid(storage.getItem(key))]);
+        }
       }
+    } catch {
+      // Storage can be unavailable; routing still works in memory.
     }
+    const legacyMid = legacy.find(([oldOrigin]) => oldOrigin === origin)?.[1] || '';
+    const originChanged = this._routingMidOrigin !== origin;
+    this._routingMidOrigin = origin;
+    this._routingMid = midFromLogin || legacyMid || (originChanged ? '' : this._routingMid) || '';
+    if (this._routingMid) this.setAttribute('routing-mid', this._routingMid);
+    else this.removeAttribute('routing-mid');
 
-    if (this._routingMid) {
-      this.setAttribute('routing-mid', this._routingMid);
-    } else {
-      this.removeAttribute('routing-mid');
-    }
-    if (this._routingMid) {
-      console.info('[bbx-mid] routing mid resolved', {
-        mid: this._routingMid,
-        source: midFromLogin ? 'login-link' : (persistedMid ? 'storage' : 'memory'),
-      });
-    } else {
-      console.info('[bbx-mid] no routing mid resolved');
+    // Web Crypto is asynchronous. The login MID is available immediately; storage
+    // migration and restoration run in the background without retaining raw keys.
+    if (globalThis.crypto?.subtle && !this._midStoragePending?.has(origin)) {
+      this._midStoragePending ||= new Set();
+      this._midStoragePending.add(origin);
+      const digestKey = async (value) => {
+        const digest = await globalThis.crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
+        return prefix + 'sha256:' + Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      };
+      (async () => {
+        try {
+          for (const [oldOrigin, oldMid] of legacy) {
+            if (oldMid) {
+              const key = await digestKey(oldOrigin);
+              storage.setItem(key, storage.getItem(key) || oldMid);
+            }
+            storage.removeItem(prefix + oldOrigin);
+          }
+          const key = await digestKey(origin);
+          if (this._routingMidOrigin !== origin) return;
+          const currentLogin = new URL(this.getAttribute('login-link') || '', window.location.href);
+          const currentMid = currentLogin.origin === origin ? this._normalizeMid(currentLogin.searchParams.get('mid')) : '';
+          const persisted = this._normalizeMid(storage.getItem(key));
+          const resolved = currentMid || this._routingMid || persisted;
+          if (resolved) {
+            const restored = !this._routingMid && !currentMid;
+            this._routingMid = resolved;
+            this.setAttribute('routing-mid', resolved);
+            if (currentMid || legacyMid) storage.setItem(key, resolved);
+            if (restored && this.iframe?.contentWindow) this._startMidSync('storage-restored');
+          }
+        } catch (error) {
+          console.warn('[bbx-mid] storage unavailable; using memory', { error: error.name });
+        } finally {
+          this._midStoragePending.delete(origin);
+        }
+      })();
     }
     return this._routingMid;
   }
@@ -2504,15 +2536,33 @@ class HyperFrame extends HTMLElement {
     this._legacyTabsCache = this._legacyTabsCache.map((tab, i) => ({ ...tab, index: i }));
   }
 
-  _resetTabsToCleanSlate(force = false, urlOverride = null) {
+  async _resetTabsToCleanSlate(force = false, urlOverride = null) {
     const attrValue = this.getAttribute('first-load-cleanse');
     if (!force && attrValue === null) return;
     const loginLink = this.getAttribute('login-link');
     if (!loginLink) return;
-    const storageKey = `bbx-session-init:${loginLink}`;
+    let storageKey;
     try {
+      const prefix = 'bbx-session-init:';
+      const digestKey = async (link) => {
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(link));
+        const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+        return `${prefix}sha256:${hash}`;
+      };
+      // Migrate each old marker before removing it so other sessions stay initialized.
+      const legacyKeys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(prefix) && !/^bbx-session-init:sha256:[a-f0-9]{64}$/.test(key)) legacyKeys.push(key);
+      }
+      for (const key of legacyKeys) {
+        const migratedKey = await digestKey(key.slice(prefix.length));
+        if (localStorage.getItem(key)) localStorage.setItem(migratedKey, '1');
+        localStorage.removeItem(key);
+      }
+      storageKey = await digestKey(loginLink);
+      if (this.getAttribute('login-link') !== loginLink) return;
       if (localStorage.getItem(storageKey)) return;
-      localStorage.setItem(storageKey, '1');
     } catch {
       return;
     }
@@ -2520,13 +2570,20 @@ class HyperFrame extends HTMLElement {
     const candidateUrl = urlOverride ?? attrValue;
     const url = typeof candidateUrl === 'string' && candidateUrl.length > 0 ? candidateUrl : null;
 
+    if (!this.iframe?.contentWindow || !this._capabilityMap?.['tabs.write'] ||
+        (url && !this._capabilityMap?.['page.navigate'])) return;
+
     const snapshot = this._legacyTabsCache.slice();
+    if (snapshot.length === 0 && !url) return;
     for (let i = snapshot.length - 1; i >= 0; i--) {
       const tabId = snapshot[i]?.id || snapshot[i]?.targetId;
-      if (tabId) this._postRaw({ type: 'closeTab', tabId, data: {} });
+      if (tabId && !this._postRaw({ type: 'closeTab', tabId, data: {} })) return;
     }
     if (url) {
-      this._postRaw({ type: 'createTab', data: { url } });
+      if (!this._postRaw({ type: 'createTab', data: { url } })) return;
+    }
+    if (this.getAttribute('login-link') === loginLink) {
+      localStorage.setItem(storageKey, '1');
     }
   }
 
@@ -2965,18 +3022,10 @@ class HyperFrame extends HTMLElement {
     }
 
     if (payload.type === 'bbx-sos') {
-      const incoming = (payload.data && typeof payload.data === 'object')
-        ? payload.data
-        : {};
-      const reasonCode = typeof incoming.reasonCode === 'string' && incoming.reasonCode.length > 0
-        ? incoming.reasonCode
-        : 'browser-unusable';
+      // Child-provided fields can contain login URLs, tokens, or arbitrary nested data.
+      const reasonCode = 'browser-unusable';
       const detail = {
-        ...incoming,
         reasonCode,
-        iframeOrigin: event.origin,
-        routingMid: this._routingMid || '',
-        loginLink: this.loginLink || '',
         forwardedAt: Date.now(),
         forwardedBy: 'hyper-frame',
       };
@@ -3135,10 +3184,9 @@ class HyperFrame extends HTMLElement {
   }
 
   _postRaw(message) {
-    if (!this.iframe.contentWindow) {
-      return;
-    }
+    if (!this.iframe?.contentWindow) return false;
     this.iframe.contentWindow.postMessage(message, this._outboundTargetOrigin());
+    return true;
   }
 
   _forwardToParent(message) {
