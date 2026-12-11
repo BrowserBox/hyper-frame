@@ -1,6 +1,6 @@
 # Hyper-Frame
 
-**Need a BrowserBox key for the backend?** [**Get your product key**](https://browserbox.io/go/gh-hyper-frame-readme-key?to=evaluate). BrowserBox will not start without one. Commercial is $119/seat/year. To try it first: $20/seat for 7 days with any email (refunded when you buy), or $5 for 14 days with a company domain.
+**Need a BrowserBox key for the backend?** [**Get your product key**](https://browserbox.io/go/pkg-npm-hyper-frame?to=evaluate). BrowserBox will not start without one. Commercial is $119/seat/year. To try it first: $20/seat for 7 days with any email (refunded when you buy), or $5 for 14 days with a company domain.
 
 **`<hyper-frame>` — an iframe that can frame any website.**
 
